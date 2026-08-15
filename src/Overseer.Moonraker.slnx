@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Overseer.Moonraker/Overseer.Moonraker.csproj" />
+  <Project Path="Overseer.Moonraker.IntegrationTests/Overseer.Moonraker.IntegrationTests.csproj" />
+</Solution>
