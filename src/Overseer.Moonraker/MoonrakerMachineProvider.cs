@@ -20,7 +20,7 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
   DateTime? _lastStatusUpdate;
   long? _connectionId;
   int _messageId = 0;
-  readonly object _statusLock = new();
+  readonly SemaphoreSlim _statusSemaphore = new(1, 1);
   readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
 
   public Task PauseJob()
@@ -82,17 +82,22 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
     bool shouldResend = false;
     MachineStatus? statusToResend = null;
 
-    lock (_statusLock)
+    await _statusSemaphore.WaitAsync();
+    try
     {
       if (
         _lastStatus != null
         && _lastStatusUpdate.HasValue
-        && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds <= (_timer?.Interval ?? 0)
+        && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds > (_timer?.Interval ?? 0)
       )
       {
         shouldResend = true;
         statusToResend = _lastStatus;
       }
+    }
+    finally
+    {
+      _statusSemaphore.Release();
     }
 
     if (shouldResend && statusToResend != null)
@@ -256,13 +261,9 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
         Target = currentBedTemp["target"]?.Value<float>() ?? lastBedTemp?.Target ?? 0,
       };
     }
-    else if (bedTool is not null && _lastStatus?.Temperatures.TryGetValue(bedTool.Index, out var temperature) == true)
+    else if (bedTool is not null && _lastStatus?.Temperatures.TryGetValue(bedTool.Index, out var bedTemp) == true)
     {
-      nextStatus.Temperatures[bedTool.Index] = temperature;
-    }
-    else
-    {
-      return;
+      nextStatus.Temperatures[bedTool.Index] = bedTemp;
     }
 
     var heaterTools = _machine.Tools.Where(x => x.ToolType == MachineToolType.Heater && x.Name != "bed").ToList();
@@ -272,7 +273,7 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
       var suffix = i == 0 ? string.Empty : i.ToString();
       var extruderKey = $"extruder{suffix}";
       var currentExtruderTemp = update[extruderKey];
-      if (currentExtruderTemp != null)
+      if (currentExtruderTemp is not null)
       {
         var lastExtruderTemp = _lastStatus?.Temperatures.GetValueOrDefault(heaterTool.Index);
         nextStatus.Temperatures[heaterTool.Index] = new MachineTemperatureStatus
@@ -282,13 +283,9 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
           Target = currentExtruderTemp["target"]?.Value<float>() ?? lastExtruderTemp?.Target ?? 0,
         };
       }
-      else if (_lastStatus?.Temperatures.TryGetValue(heaterTool.Index, out var temperature2) == true)
+      else if (_lastStatus?.Temperatures.TryGetValue(heaterTool.Index, out var heaterTemp) == true)
       {
-        nextStatus.Temperatures[heaterTool.Index] = temperature2;
-      }
-      else
-      {
-        return;
+        nextStatus.Temperatures[heaterTool.Index] = heaterTemp;
       }
     }
 
@@ -315,13 +312,18 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
       }
     }
 
-    lock (_statusLock)
+    await _statusSemaphore.WaitAsync();
+    try
     {
       if (_lastStatus is not null && _lastStatus.Equals(nextStatus))
         return;
 
       _lastStatus = nextStatus;
       _lastStatusUpdate = DateTime.UtcNow;
+    }
+    finally
+    {
+      _statusSemaphore.Release();
     }
 
     StatusUpdated?.Invoke(this, new MachineStatusEventArgs(nextStatus));

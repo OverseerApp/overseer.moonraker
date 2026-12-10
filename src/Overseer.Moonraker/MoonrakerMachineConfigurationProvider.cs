@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using Overseer.Moonraker.Models;
@@ -17,12 +18,18 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
       throw new OverseerException("invalid_request");
     }
 
-    updatedMachine.Url = new UriBuilder(updatedMachine.IpAddress)
+    if (!IPAddress.TryParse(updatedMachine.IpAddress, out var _))
     {
-      Path = "/",
-      Scheme = "http",
-      Port = 80,
-    }.Uri.ToString();
+      throw new OverseerException("invalid_request");
+    }
+
+    var urlBuilder = new UriBuilder(updatedMachine.IpAddress) { Path = "/", Scheme = "http" };
+    if (urlBuilder.Port == -1)
+    {
+      urlBuilder.Port = 7125;
+    }
+
+    updatedMachine.Url = urlBuilder.ToString();
 
     var client = httpClientFactory.CreateClient();
 
@@ -79,7 +86,9 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
 
       // Always update the list of available cameras.
       // Multiple cameras are supported; if the first one isn't the main camera, allow the user to select another one.
-      updatedMachine.AvailableWebCams = cameras.Result.Webcams.ToDictionary(x => x.Name!, x => new Uri(new Uri(updatedMachine.Url), x.StreamUrl).ToString());
+      updatedMachine.AvailableWebcams = cameras
+        .Result.Webcams.Where(x => !string.IsNullOrWhiteSpace(x.Name) && !string.IsNullOrWhiteSpace(x.StreamUrl))
+        .ToDictionary(x => x.Name!, x => new Uri(new Uri(updatedMachine.Url), x.StreamUrl).ToString());
     }
 
     return updatedMachine;

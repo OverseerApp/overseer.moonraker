@@ -24,6 +24,20 @@ public record MoonrakerMachine : Machine
     }
   }
 
+  [MachineProperty(displayType: MachinePropertyDisplayType.UpdateOnly)]
+  public override string? WebcamUrl
+  {
+    get => base.WebcamUrl;
+    set => base.WebcamUrl = value;
+  }
+
+  [MachineProperty(displayType: MachinePropertyDisplayType.UpdateOnly)]
+  public override MachineWebcamOrientation? WebcamOrientation
+  {
+    get => base.WebcamOrientation;
+    set => base.WebcamOrientation = value;
+  }
+
   [MachineProperty(
     displayName: "IP Address",
     description: "The IP address of the Moonraker printer (e.g., 192.168.1.100).",
@@ -51,11 +65,14 @@ public record MoonrakerMachine : Machine
   /// The available webcams discovered from the Moonraker API. Used to allow the user
   /// to select a webcam when multiple cameras are available.
   /// </summary>
+  /// <remarks>
+  /// Support for this will be added later
+  /// </remarks>
   [MachineProperty(isIgnored: true)]
-  public Dictionary<string, string> AvailableWebCams
+  public Dictionary<string, string> AvailableWebcams
   {
-    get => GetProperty<Dictionary<string, string>>(nameof(AvailableWebCams)) ?? [];
-    set => SetProperty(nameof(AvailableWebCams), value);
+    get => GetProperty<Dictionary<string, string>>(nameof(AvailableWebcams)) ?? [];
+    set => SetProperty(nameof(AvailableWebcams), value);
   }
 
   [JsonIgnore]
