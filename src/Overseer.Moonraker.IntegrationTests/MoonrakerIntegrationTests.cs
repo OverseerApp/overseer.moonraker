@@ -23,26 +23,21 @@ public class MoonrakerIntegrationTests
 
   private static async Task<MachineStatus> GetStatusAsync(MoonrakerMachineProvider provider, MoonrakerMachine machine)
   {
-    var tcs = new TaskCompletionSource<MachineStatus>();
+    var sink = new CollectingStatusSink();
 
-    provider.StatusUpdated += (s, e) =>
+    await provider.StartAsync(machine, 1000, sink);
+
+    MachineStatus status;
+    try
     {
-      tcs.TrySetResult(e.Status);
-    };
-
-    provider.Start(1000, machine);
-
-    var delayTask = Task.Delay(TimeSpan.FromSeconds(15));
-    var completedTask = await Task.WhenAny(tcs.Task, delayTask);
-
-    provider.Stop();
-
-    if (completedTask == delayTask)
+      status = await sink.WaitForStatusAsync(TimeSpan.FromSeconds(15));
+    }
+    finally
     {
-      throw new TimeoutException("Timed out waiting for status update.");
+      await provider.StopAsync();
     }
 
-    return await tcs.Task;
+    return status;
   }
 
   [Fact]

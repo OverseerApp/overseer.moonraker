@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Http;
 using System.Net.Http.Json;
 using Overseer.Moonraker.Models;
 using Overseer.Server.Integration.Common;
@@ -7,9 +6,11 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.Moonraker;
 
-public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClientFactory) : IMachineConfigurationProvider<MoonrakerMachine>
+public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachineConfigurationProvider
 {
-  public async Task<MoonrakerMachine> Configure(Machine machine)
+  public string MachineType => "Moonraker";
+
+  public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new MoonrakerMachine(machine);
 
@@ -23,7 +24,7 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
       throw new OverseerException("invalid_request");
     }
 
-    var urlBuilder = new UriBuilder(updatedMachine.IpAddress) { Path = "/", Scheme = "http" };
+    var urlBuilder = new UriBuilder(updatedMachine.IpAddress) { Scheme = "http" };
     if (urlBuilder.Port == -1)
     {
       urlBuilder.Port = 7125;
@@ -31,12 +32,10 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
 
     updatedMachine.Url = urlBuilder.ToString();
 
-    var client = httpClientFactory.CreateClient();
-
     // Detect extruders and heaters
     var tools = new List<MachineTool>();
     var objectsUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/list" }.Uri;
-    var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri);
+    var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri, cancellationToken);
     var extruderObjects = printerObjectList?.Result?.Objects.Where(x => x.StartsWith("extruder"));
     if (extruderObjects != null)
     {
@@ -48,7 +47,7 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
     }
 
     var heatersUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/query", Query = "heaters" }.Uri;
-    var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri);
+    var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri, cancellationToken);
     var availableHeaters = heaters?.Result?.Status?.Heaters?.AvailableHeaters;
     if (availableHeaters is not null)
     {
@@ -73,7 +72,7 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
 
     // Detect webcams
     var camerasUri = new UriBuilder(updatedMachine.Url) { Path = "server/webcams/list" }.Uri;
-    var cameras = await client.GetFromJsonAsync<CameraListResponse>(camerasUri);
+    var cameras = await client.GetFromJsonAsync<CameraListResponse>(camerasUri, cancellationToken);
     if (cameras?.Result?.Webcams?.Count > 0)
     {
       // If this is an update, and a webcam in the list is already selected, keep it

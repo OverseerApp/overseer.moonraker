@@ -8,55 +8,67 @@ using Timer = System.Timers.Timer;
 
 namespace Overseer.Moonraker;
 
-public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine>
+/// <summary>
+/// Talks to Moonraker's JSON-RPC websocket and reports printer status.
+///
+/// One instance per configured machine. All timers and sockets are torn down by
+/// <see cref="StopAsync"/>, and no member is <c>async void</c> that can leak an exception into the host.
+/// </summary>
+public sealed class MoonrakerMachineProvider : IMachineProvider
 {
-  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
+  readonly SemaphoreSlim _statusSemaphore = new(1, 1);
+  readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
 
   MoonrakerMachine? _machine;
   Timer? _timer;
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
+  IMachineStatusSink? _sink;
   MachineStatus? _lastStatus;
   DateTime? _lastStatusUpdate;
   long? _connectionId;
-  int _messageId = 0;
-  readonly SemaphoreSlim _statusSemaphore = new(1, 1);
-  readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
+  int _messageId;
+  bool _stopped = true;
 
-  public Task PauseJob()
-  {
-    return SendMessage("printer.print.pause", new { });
-  }
+  public string MachineType => "Moonraker";
 
-  public Task ResumeJob()
-  {
-    return SendMessage("printer.print.resume", new { });
-  }
+  public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) => SendMessage("printer.print.pause", new { }, cancellationToken);
 
-  public Task CancelJob()
-  {
-    return SendMessage("printer.print.cancel", new { });
-  }
+  public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) => SendMessage("printer.print.resume", new { }, cancellationToken);
 
-  public void Start<TMachine>(int interval, TMachine machine)
-    where TMachine : Machine, new()
+  public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) => SendMessage("printer.print.cancel", new { }, cancellationToken);
+
+  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+
     _machine = machine as MoonrakerMachine ?? new MoonrakerMachine(machine);
+    _sink = sink;
 
-    _timer?.Dispose();
-    _timer = new Timer(interval);
+    StopTimer();
+    _timer = new Timer(intervalMs) { AutoReset = true };
     _timer.Elapsed += OnTimerElapsed;
-    _timer.AutoReset = true;
     _timer.Start();
 
-    Task.Run(Connect);
+    _stopped = false;
+    _ = Connect();
+
+    return ValueTask.CompletedTask;
   }
 
-  public async void Stop()
+  public async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
-    _timer?.Dispose();
-    _timer = null;
-    _cancellationTokenSource?.Cancel();
+    if (_stopped)
+      return;
+
+    _stopped = true;
+    StopTimer();
+
+    if (_cancellationTokenSource is not null)
+    {
+      await _cancellationTokenSource.CancelAsync();
+    }
 
     if (_webSocket is { State: WebSocketState.Open or WebSocketState.CloseReceived })
     {
@@ -75,45 +87,67 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
     _webSocket = null;
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = null;
+    _sink = null;
+  }
+
+  public async ValueTask DisposeAsync() => await StopAsync();
+
+  void StopTimer()
+  {
+    if (_timer is null)
+      return;
+
+    _timer.Elapsed -= OnTimerElapsed;
+    _timer.Dispose();
+    _timer = null;
   }
 
   async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
   {
-    bool shouldResend = false;
-    MachineStatus? statusToResend = null;
-
-    await _statusSemaphore.WaitAsync();
     try
     {
-      if (
-        _lastStatus != null
-        && _lastStatusUpdate.HasValue
-        && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds > (_timer?.Interval ?? 0)
-      )
+      bool shouldResend = false;
+      MachineStatus? statusToResend = null;
+
+      await _statusSemaphore.WaitAsync();
+      try
       {
-        shouldResend = true;
-        statusToResend = _lastStatus;
+        if (
+          _lastStatus != null
+          && _lastStatusUpdate.HasValue
+          && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds > (_timer?.Interval ?? 0)
+        )
+        {
+          shouldResend = true;
+          statusToResend = _lastStatus;
+        }
+      }
+      finally
+      {
+        _statusSemaphore.Release();
+      }
+
+      if (shouldResend && statusToResend != null)
+      {
+        await PublishAsync(statusToResend);
+      }
+
+      if (_webSocket == null || _webSocket.State != WebSocketState.Open)
+      {
+        await Connect();
       }
     }
-    finally
+    catch (Exception ex)
     {
-      _statusSemaphore.Release();
-    }
-
-    if (shouldResend && statusToResend != null)
-    {
-      StatusUpdated?.Invoke(this, new MachineStatusEventArgs(statusToResend));
-    }
-
-    if (_webSocket == null || _webSocket.State != WebSocketState.Open)
-    {
-      await Connect();
+      // This callback is the one place an exception could still escape into the host, so swallow it
+      // and let the next tick retry.
+      Console.Error.WriteLine($"Moonraker timer tick failed: {ex}");
     }
   }
 
   async Task Connect()
   {
-    if (_machine is null)
+    if (_machine is null || _stopped)
       return;
 
     if (!await _connectionSemaphore.WaitAsync(0))
@@ -234,6 +268,9 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
 
   async Task ProcessStatusUpdate(JObject update)
   {
+    if (_machine is null)
+      return;
+
     MachineState? nextState = null;
     var printStats = update["print_stats"];
     if (printStats != null && printStats["state"] != null)
@@ -247,7 +284,7 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
       };
     }
 
-    var nextStatus = new MachineStatus { MachineId = _machine!.Id, State = nextState ?? _lastStatus?.State ?? MachineState.Idle };
+    var nextStatus = new MachineStatus { MachineId = _machine.Id, State = nextState ?? _lastStatus?.State ?? MachineState.Idle };
 
     var bedTool = _machine.Tools.FirstOrDefault(x => x.ToolType == MachineToolType.Heater && x.Name == "bed");
     var currentBedTemp = update["heater_bed"];
@@ -291,25 +328,19 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
 
     if (nextStatus.State != MachineState.Idle)
     {
-      nextStatus.ElapsedJobTime = printStats?["total_duration"]?.Value<int>() ?? _lastStatus?.ElapsedJobTime ?? 0;
+      var elapsed = printStats?["total_duration"]?.Value<int>() ?? _lastStatus?.ElapsedJobTime ?? 0;
+      var progress = update["display_status"]?["progress"] != null
+        ? update["display_status"]!["progress"]!.Value<float>() * 100
+        : _lastStatus?.Progress ?? 0;
 
-      if (update["display_status"]?["progress"] != null)
-      {
-        nextStatus.Progress = update["display_status"]!["progress"]!.Value<float>() * 100;
-      }
-      else
-      {
-        nextStatus.Progress = _lastStatus?.Progress ?? 0;
-      }
+      var estimated = progress > 0 ? (int)((elapsed / (progress / 100.0f)) - elapsed) : _lastStatus?.EstimatedTimeRemaining ?? 0;
 
-      if (nextStatus.Progress > 0)
+      nextStatus = nextStatus with
       {
-        nextStatus.EstimatedTimeRemaining = (int)((nextStatus.ElapsedJobTime / (nextStatus.Progress / 100.0f)) - nextStatus.ElapsedJobTime);
-      }
-      else
-      {
-        nextStatus.EstimatedTimeRemaining = _lastStatus?.EstimatedTimeRemaining ?? 0;
-      }
+        ElapsedJobTime = elapsed,
+        Progress = progress,
+        EstimatedTimeRemaining = estimated,
+      };
     }
 
     await _statusSemaphore.WaitAsync();
@@ -326,10 +357,26 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
       _statusSemaphore.Release();
     }
 
-    StatusUpdated?.Invoke(this, new MachineStatusEventArgs(nextStatus));
+    await PublishAsync(nextStatus);
   }
 
-  async Task SendMessage(string method, object @params)
+  async Task PublishAsync(MachineStatus status)
+  {
+    var sink = _sink;
+    if (sink is null)
+      return;
+
+    try
+    {
+      await sink.PublishAsync(status);
+    }
+    catch
+    {
+      // A failed publish must not break the receive loop; the next tick re-emits.
+    }
+  }
+
+  async ValueTask SendMessage(string method, object @params, CancellationToken cancellationToken = default)
   {
     if (_webSocket == null)
       return;
@@ -348,7 +395,7 @@ public sealed class MoonrakerMachineProvider : IMachineProvider<MoonrakerMachine
       };
       var json = JsonSerializer.Serialize(message);
       var buffer = Encoding.UTF8.GetBytes(json);
-      await _webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, _cancellationTokenSource.Token);
+      await _webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, cancellationToken);
     }
     catch
     {
