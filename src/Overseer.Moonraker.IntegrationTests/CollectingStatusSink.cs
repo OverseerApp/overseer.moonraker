@@ -19,8 +19,12 @@ sealed class CollectingStatusSink() : IMachineStatusSink
     return ValueTask.CompletedTask;
   }
 
-  public Task<MachineStatus> WaitForStatusAsync(TimeSpan timeout) =>
-    Task.WhenAny(_first.Task, Task.Delay(timeout)).Result == _first.Task
-      ? _first.Task
-      : Task.FromException<MachineStatus>(new TimeoutException("Timed out waiting for status update."));
+  public async Task<MachineStatus> WaitForStatusAsync(TimeSpan timeout)
+  {
+    var completed = await Task.WhenAny(_first.Task, Task.Delay(timeout));
+    if (completed != _first.Task)
+      throw new TimeoutException("Timed out waiting for status update.");
+
+    return await _first.Task;
+  }
 }

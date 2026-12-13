@@ -75,15 +75,46 @@ public record MoonrakerMachine : Machine
     set => SetProperty(nameof(AvailableWebcams), value);
   }
 
+  /// <summary>
+  /// Maps each heater tool's index to the Moonraker object that reports its temperature
+  /// ("extruder", "extruder1", "heater_bed", "heater_generic dry_box", ...).
+  ///
+  /// Klipper object names cannot be reconstructed from a tool's position: extruders may be
+  /// discovered out of order and <c>heater_generic</c> objects are interleaved with them, so the
+  /// name has to be recorded when the machine is configured.
+  /// </summary>
+  [MachineProperty(isIgnored: true)]
+  public Dictionary<int, string> HeaterObjectNames
+  {
+    get => GetProperty<Dictionary<int, string>>(nameof(HeaterObjectNames)) ?? [];
+    set => SetProperty(nameof(HeaterObjectNames), value);
+  }
+
+  /// <summary>
+  /// The Moonraker objects to subscribe to for temperature updates. Derived from
+  /// <see cref="HeaterObjectNames"/> so every discovered heater is reported.
+  ///
+  /// A machine configured before the mapping existed has no recorded names, so fall back to the
+  /// single-extruder plus heated-bed objects rather than subscribing to nothing.
+  /// </summary>
+  [JsonIgnore]
+  internal IReadOnlyCollection<string> HeaterSubscriptionObjects =>
+    HeaterObjectNames.Count > 0
+      ? HeaterObjectNames.Values.Distinct().ToList()
+      : Tools.Any(t => t.Name == "bed")
+        ? ["extruder", "heater_bed"]
+        : ["extruder"];
+
   [JsonIgnore]
   internal Uri? WebSocketUri
   {
     get
     {
-      if (string.IsNullOrWhiteSpace(IpAddress))
+      var wsUrl = MoonrakerEndpoint.TryBuildWebSocketUrl(Url);
+      if (wsUrl is null || !Uri.TryCreate(wsUrl, UriKind.Absolute, out var uri))
         return null;
 
-      return new UriBuilder(IpAddress) { Scheme = "ws", Path = "websocket" }.Uri;
+      return uri;
     }
   }
 }

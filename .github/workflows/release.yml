@@ -34,11 +34,16 @@ jobs:
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
+      # The dispatch input is untrusted, so it reaches the script through an environment variable
+      # rather than being interpolated into the shell source, where `$(...)` would execute.
       - name: Get version
         id: get_version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
           else
             VERSION=${GITHUB_REF#refs/tags/v}
           fi
@@ -46,7 +51,7 @@ jobs:
             echo "::error::Invalid version format '$VERSION'. Expected semantic version (e.g., 1.0.0 or 1.0.0-beta.1)"
             exit 1
           fi
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION"
 
       - name: Restore dependencies
@@ -68,13 +73,16 @@ jobs:
 
       - name: Create release artifact
         id: artifact
+        env:
+          VERSION: ${{ steps.get_version.outputs.VERSION }}
         run: |
-          # The manifest is part of the package the server installs from.
-          cp plugin.json publish/plugin.json
+          # The manifest is part of the package the server installs from, so it has to declare the
+          # version being released rather than the placeholder committed to the repository.
+          jq --arg version "$VERSION" '.version = $version' plugin.json > publish/plugin.json
           cd publish
-          zip -r ../Overseer.Moonraker-v${{ steps.get_version.outputs.VERSION }}.zip .
+          zip -r "../Overseer.Moonraker-v${VERSION}.zip" .
           cd ..
-          echo "sha256=$(sha256sum Overseer.Moonraker-v${{ steps.get_version.outputs.VERSION }}.zip | cut -d' ' -f1)" >> $GITHUB_OUTPUT
+          echo "sha256=$(sha256sum "Overseer.Moonraker-v${VERSION}.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

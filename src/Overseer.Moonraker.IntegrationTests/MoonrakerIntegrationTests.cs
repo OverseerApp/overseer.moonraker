@@ -40,7 +40,7 @@ public class MoonrakerIntegrationTests
     return status;
   }
 
-  [Fact]
+  [StateScenarioFact("idle")]
   public async Task TestIdleState()
   {
     // Setup: Moonraker printer should be connected but not printing.
@@ -52,7 +52,7 @@ public class MoonrakerIntegrationTests
     Assert.Equal(MachineState.Idle, status.State);
   }
 
-  [Fact]
+  [StateScenarioFact("printing")]
   public async Task TestPrintingState()
   {
     // Setup: Moonraker printer should be actively printing a job.

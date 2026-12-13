@@ -1,3 +1,4 @@
+using System.Reflection;
 using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 
@@ -17,10 +18,17 @@ public sealed class MoonrakerPlugin : IOverseerPlugin
     return new PluginDescriptor(
       "overseer.moonraker",
       "Moonraker",
-      typeof(MoonrakerPlugin).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
+      PluginVersion(),
       PluginCapabilities.MachineProvider
     );
   }
+
+  // Releases may be prereleases ("1.1.0-beta.1"), which AssemblyVersion cannot represent, so the
+  // informational version is reported instead. Its "+commit" build metadata suffix is stripped.
+  static string PluginVersion() =>
+    typeof(MoonrakerPlugin).GetCustomAttribute<AssemblyInformationalVersionAttribute>() is { } info
+      ? info.InformationalVersion.Split('+')[0]
+      : "0.0.0";
 
   public ValueTask StartAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 

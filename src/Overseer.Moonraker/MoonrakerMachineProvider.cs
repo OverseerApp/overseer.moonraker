@@ -21,10 +21,15 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
   readonly SemaphoreSlim _statusSemaphore = new(1, 1);
   readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
 
+  // ClientWebSocket allows only one outstanding SendAsync, so message-id allocation and the send
+  // itself are serialized together.
+  readonly SemaphoreSlim _sendGate = new(1, 1);
+
   MoonrakerMachine? _machine;
   Timer? _timer;
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
+  Task _connectionTask = Task.CompletedTask;
   IMachineStatusSink? _sink;
   MachineStatus? _lastStatus;
   DateTime? _lastStatusUpdate;
@@ -54,7 +59,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     _timer.Start();
 
     _stopped = false;
-    _ = Connect();
+    _connectionTask = Connect();
 
     return ValueTask.CompletedTask;
   }
@@ -83,6 +88,25 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
       {
         _log.Warn($"Failed to gracefully close WebSocket: {ex.Message}");
       }
+    }
+
+    // Await the receive loop and anything it was publishing before releasing its resources; a
+    // publication still suspended on the sink would otherwise outlive shutdown and keep the
+    // connection semaphore held, blocking an immediate restart.
+    try
+    {
+      await _connectionTask;
+    }
+    catch (OperationCanceledException)
+    {
+    }
+    catch (Exception ex)
+    {
+      _log.Error("Moonraker connection loop did not stop cleanly", ex);
+    }
+    finally
+    {
+      _connectionTask = Task.CompletedTask;
     }
 
     _webSocket?.Dispose();
@@ -136,7 +160,9 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
       if (_webSocket == null || _webSocket.State != WebSocketState.Open)
       {
-        await Connect();
+        // Track the reconnect so StopAsync can await it too.
+        _connectionTask = Connect();
+        await _connectionTask;
       }
     }
     catch (Exception ex)
@@ -194,7 +220,9 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     _messageId = 0;
     _connectionId = null;
 
-    await SendMessage(
+    // The handshake is not a user-initiated control call, so a failure here is logged and the
+    // reconnect loop retries rather than surfacing an error.
+    await TrySend(
       "server.connection.identify",
       new
       {
@@ -204,23 +232,41 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
         type = "other",
       }
     );
-    await SendMessage(
-      "printer.objects.subscribe",
-      new
-      {
-        objects = new
-        {
-          print_stats = (object?)null,
-          pause_resume = (object?)null,
-          display_status = (object?)null,
-          heaters = (object?)null,
-          heater_bed = (object?)null,
-          system_stats = (object?)null,
-          toolhead = (object?)null,
-          extruder = (object?)null,
-        },
-      }
-    );
+
+    // Moonraker only reports subscribed objects, so every heater discovered during configuration
+    // must be listed here or its temperature never arrives.
+    var objects = new Dictionary<string, object?>
+    {
+      ["print_stats"] = null,
+      ["pause_resume"] = null,
+      ["display_status"] = null,
+      ["heaters"] = null,
+      ["system_stats"] = null,
+      ["toolhead"] = null,
+    };
+
+    foreach (var heaterObject in _machine?.HeaterSubscriptionObjects ?? [])
+    {
+      objects[heaterObject] = null;
+    }
+
+    await TrySend("printer.objects.subscribe", new { objects });
+  }
+
+  /// <summary>
+  /// Sends a request for the provider's own bookkeeping, swallowing failures so the reconnect loop
+  /// can retry instead of tearing the connection down.
+  /// </summary>
+  async Task TrySend(string method, object @params)
+  {
+    try
+    {
+      await SendMessage(method, @params);
+    }
+    catch (Exception ex)
+    {
+      _log.Warn($"Failed to send {method}: {ex.Message}");
+    }
   }
 
   async Task ReceiveLoop()
@@ -255,19 +301,29 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     if (message == null)
       return;
 
-    if (message["result"]?["connection_id"] != null)
+    // A control call can answer with a scalar such as "ok", so only inspect object-shaped results.
+    if (message["result"] is JObject result)
     {
-      _connectionId = message["result"]!["connection_id"]!.Value<long>();
-    }
-    else
-    {
-      if (message["result"]?["status"] != null)
+      if (result["connection_id"] != null)
       {
-        await ProcessStatusUpdate((JObject)message["result"]!["status"]!);
+        _connectionId = result["connection_id"]!.Value<long>();
+        return;
       }
-      else if (message["params"] is JArray arr && arr.Count > 0)
+
+      if (result["status"] is JObject status)
       {
-        await ProcessStatusUpdate((JObject)arr[0]);
+        await ProcessStatusUpdate(status);
+        return;
+      }
+    }
+
+    // Only status notifications carry a status payload in params; other notifications (such as
+    // notify_gcode_response) carry strings and must not be treated as status updates.
+    if (message["method"]?.Value<string>() == "notify_status_update" && message["params"] is JArray arr && arr.Count > 0)
+    {
+      if (arr[0] is JObject statusUpdate)
+      {
+        await ProcessStatusUpdate(statusUpdate);
       }
     }
   }
@@ -292,43 +348,37 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
     var nextStatus = new MachineStatus { MachineId = _machine.Id, State = nextState ?? _lastStatus?.State ?? MachineState.Idle };
 
-    var bedTool = _machine.Tools.FirstOrDefault(x => x.ToolType == MachineToolType.Heater && x.Name == "bed");
-    var currentBedTemp = update["heater_bed"];
-    if (bedTool is not null && currentBedTemp != null)
-    {
-      var lastBedTemp = _lastStatus?.Temperatures.GetValueOrDefault(bedTool.Index);
-      nextStatus.Temperatures[bedTool.Index] = new MachineTemperatureStatus
-      {
-        HeaterIndex = bedTool.Index,
-        Actual = currentBedTemp["temperature"]?.Value<float>() ?? lastBedTemp?.Actual ?? 0,
-        Target = currentBedTemp["target"]?.Value<float>() ?? lastBedTemp?.Target ?? 0,
-      };
-    }
-    else if (bedTool is not null && _lastStatus?.Temperatures.TryGetValue(bedTool.Index, out var bedTemp) == true)
-    {
-      nextStatus.Temperatures[bedTool.Index] = bedTemp;
-    }
+    // Read each heater from the Moonraker object recorded for it. Reconstructing names from the
+    // tool's position assigns nozzle readings to the wrong tool when objects are discovered out of
+    // order or a heater_generic is present.
+    var heaterObjectNames = _machine.HeaterObjectNames;
+    var heaterTools = _machine.Tools.Where(x => x.ToolType == MachineToolType.Heater).ToList();
 
-    var heaterTools = _machine.Tools.Where(x => x.ToolType == MachineToolType.Heater && x.Name != "bed").ToList();
-    for (int i = 0; i < heaterTools.Count; i++)
+    foreach (var heaterTool in heaterTools)
     {
-      var heaterTool = heaterTools[i];
-      var suffix = i == 0 ? string.Empty : i.ToString();
-      var extruderKey = $"extruder{suffix}";
-      var currentExtruderTemp = update[extruderKey];
-      if (currentExtruderTemp is not null)
+      var objectName =
+        heaterObjectNames.TryGetValue(heaterTool.Index, out var recorded)
+          ? recorded
+          : heaterTool.Name == "bed"
+            ? "heater_bed"
+            : heaterTool.Index == 0
+              ? "extruder"
+              : $"extruder{heaterTool.Index}";
+
+      var current = update[objectName];
+      if (current is not null)
       {
-        var lastExtruderTemp = _lastStatus?.Temperatures.GetValueOrDefault(heaterTool.Index);
+        var last = _lastStatus?.Temperatures.GetValueOrDefault(heaterTool.Index);
         nextStatus.Temperatures[heaterTool.Index] = new MachineTemperatureStatus
         {
           HeaterIndex = heaterTool.Index,
-          Actual = currentExtruderTemp["temperature"]?.Value<float>() ?? lastExtruderTemp?.Actual ?? 0,
-          Target = currentExtruderTemp["target"]?.Value<float>() ?? lastExtruderTemp?.Target ?? 0,
+          Actual = current["temperature"]?.Value<float>() ?? last?.Actual ?? 0,
+          Target = current["target"]?.Value<float>() ?? last?.Target ?? 0,
         };
       }
-      else if (_lastStatus?.Temperatures.TryGetValue(heaterTool.Index, out var heaterTemp) == true)
+      else if (_lastStatus?.Temperatures.TryGetValue(heaterTool.Index, out var previous) == true)
       {
-        nextStatus.Temperatures[heaterTool.Index] = heaterTemp;
+        nextStatus.Temperatures[heaterTool.Index] = previous;
       }
     }
 
@@ -382,16 +432,20 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     }
   }
 
+  /// <summary>
+  /// Sends a JSON-RPC request. Failures and caller cancellation are propagated so a control
+  /// operation is never reported as successful when its command did not reach the printer.
+  /// </summary>
   async ValueTask SendMessage(string method, object @params, CancellationToken cancellationToken = default)
   {
-    if (_webSocket == null)
-      return;
+    var webSocket = _webSocket;
+    if (webSocket is null || webSocket.State != WebSocketState.Open)
+      throw new InvalidOperationException($"{MachineType} is not connected; {method} was not sent.");
 
-    if (_cancellationTokenSource is null || _cancellationTokenSource.IsCancellationRequested)
-      return;
-
+    await _sendGate.WaitAsync(cancellationToken);
     try
     {
+      // Allocate the id inside the gate so concurrent sends cannot reuse one.
       var message = new
       {
         jsonrpc = "2.0",
@@ -401,12 +455,23 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
       };
       var json = JsonSerializer.Serialize(message);
       var buffer = Encoding.UTF8.GetBytes(json);
-      await _webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, cancellationToken);
+      await webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, cancellationToken);
+    }
+    catch (OperationCanceledException)
+    {
+      // The caller cancelled the operation, not the provider; report it rather than success.
+      throw;
     }
     catch (Exception ex)
     {
-      // The receive loop or timer handles reconnection.
+      // The receive loop or timer handles reconnection, but the caller must learn that its command
+      // did not reach the printer.
       _log.Error($"Failed to send message: {method}", ex);
+      throw new InvalidOperationException($"Failed to send {method}.", ex);
+    }
+    finally
+    {
+      _sendGate.Release();
     }
   }
 }

@@ -1,4 +1,4 @@
-using System.Net;
+using System.Globalization;
 using System.Net.Http.Json;
 using Overseer.Moonraker.Models;
 using Overseer.Server.Integration.Common;
@@ -19,55 +19,80 @@ public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachine
       throw new OverseerException("invalid_request");
     }
 
-    if (!IPAddress.TryParse(updatedMachine.IpAddress, out var _))
+    // Accept a bare address, an address with a port (e.g. "192.168.1.100:7125") or a full
+    // reverse-proxy URL, and resolve one endpoint that both the API and the websocket use.
+    var url = MoonrakerEndpoint.TryBuildHttpUrl(updatedMachine.IpAddress);
+    if (url is null)
     {
       throw new OverseerException("invalid_request");
     }
 
-    var urlBuilder = new UriBuilder(updatedMachine.IpAddress) { Scheme = "http" };
-    if (urlBuilder.Port == -1)
-    {
-      urlBuilder.Port = 7125;
-    }
+    updatedMachine.Url = url;
 
-    updatedMachine.Url = urlBuilder.ToString();
-
-    // Detect extruders and heaters
     var tools = new List<MachineTool>();
+    var heaterObjectNames = new Dictionary<int, string>();
+
+    // Detect extruders. Klipper also exposes objects such as "extruder_stepper <name>", which are
+    // not heaters, so only "extruder" and numerically suffixed extruders are accepted.
     var objectsUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/list" }.Uri;
     var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri, cancellationToken);
-    var extruderObjects = printerObjectList?.Result?.Objects.Where(x => x.StartsWith("extruder"));
+    var extruderObjects = printerObjectList?.Result?.Objects.Select(x => x.Trim()).Where(x => x.StartsWith("extruder"));
     if (extruderObjects != null)
     {
       foreach (var x in extruderObjects)
       {
-        var index = x == "extruder" ? 0 : int.Parse(x.Replace("extruder", string.Empty));
+        var suffix = x.Substring("extruder".Length);
+        var index = suffix.Length == 0 ? 0 : int.TryParse(suffix, out var parsed) ? parsed : -1;
+        if (index < 0)
+          continue;
+
         tools.Add(new MachineTool(MachineToolType.Extruder, index));
       }
     }
 
+    // Detect heaters, keeping each object's name so temperature lookups do not depend on list order.
     var heatersUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/query", Query = "heaters" }.Uri;
     var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri, cancellationToken);
     var availableHeaters = heaters?.Result?.Status?.Heaters?.AvailableHeaters;
     if (availableHeaters is not null)
     {
-      foreach (var heater in availableHeaters)
+      var extruderIndices = tools.Where(t => t.ToolType == MachineToolType.Extruder).Select(t => t.Index).ToHashSet();
+      var nextHeaterIndex = 0;
+
+      foreach (var heater in availableHeaters.Select(x => x.Trim()).Where(x => x.Length > 0).Distinct())
       {
-        var index = availableHeaters.IndexOf(heater);
-        if (heater == "heater_bed")
+        // An extruder heater shares its index with the matching extruder tool; everything else
+        // (heater_bed, heater_generic, ...) gets its own index.
+        int index;
+        var isNumberedExtruder = heater.StartsWith("extruder", StringComparison.Ordinal);
+        var extruderSuffix = isNumberedExtruder ? heater["extruder".Length..] : string.Empty;
+        isNumberedExtruder = isNumberedExtruder && (extruderSuffix.Length == 0 || int.TryParse(extruderSuffix, out _));
+
+        if (isNumberedExtruder)
         {
-          tools.Add(new MachineTool(MachineToolType.Heater, index, "bed"));
+          index = extruderSuffix.Length == 0 ? 0 : int.Parse(extruderSuffix, CultureInfo.InvariantCulture);
         }
         else
         {
-          tools.Add(new MachineTool(MachineToolType.Heater, index));
+          while (extruderIndices.Contains(nextHeaterIndex))
+            nextHeaterIndex++;
+
+          index = nextHeaterIndex++;
         }
+
+        tools.Add(heater == "heater_bed" ? new MachineTool(MachineToolType.Heater, index, "bed") : new MachineTool(MachineToolType.Heater, index));
+        heaterObjectNames[index] = heater;
       }
     }
 
     if (tools.Count != 0)
     {
       updatedMachine.Tools = tools;
+    }
+
+    if (heaterObjectNames.Count != 0)
+    {
+      updatedMachine.HeaterObjectNames = heaterObjectNames;
     }
 
     // Detect webcams
