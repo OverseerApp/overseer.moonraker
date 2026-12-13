@@ -1,0 +1,16 @@
+{
+  "id": "overseer.moonraker",
+  "name": "Moonraker",
+  "author": "Overseer",
+  "description": "Moonraker integration for Overseer.",
+  "license": "AGPL-3.0",
+  "githubRepository": "https://github.com/OverseerApp/overseer.moonraker",
+  "version": "1.0.0",
+  "entry": "Overseer.Moonraker.dll",
+  "entryType": "Overseer.Moonraker.MoonrakerPlugin",
+  "capabilities": "MachineProvider",
+  "contract": {
+    "min": "2.0.0",
+    "max": "2"
+  }
+}

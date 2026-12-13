@@ -23,46 +23,41 @@ public class MoonrakerIntegrationTests
 
   private static async Task<MachineStatus> GetStatusAsync(MoonrakerMachineProvider provider, MoonrakerMachine machine)
   {
-    var tcs = new TaskCompletionSource<MachineStatus>();
+    var sink = new CollectingStatusSink();
 
-    provider.StatusUpdated += (s, e) =>
+    await provider.StartAsync(machine, 1000, sink);
+
+    MachineStatus status;
+    try
     {
-      tcs.TrySetResult(e.Status);
-    };
-
-    provider.Start(1000, machine);
-
-    var delayTask = Task.Delay(TimeSpan.FromSeconds(15));
-    var completedTask = await Task.WhenAny(tcs.Task, delayTask);
-
-    provider.Stop();
-
-    if (completedTask == delayTask)
+      status = await sink.WaitForStatusAsync(TimeSpan.FromSeconds(15));
+    }
+    finally
     {
-      throw new TimeoutException("Timed out waiting for status update.");
+      await provider.StopAsync();
     }
 
-    return await tcs.Task;
+    return status;
   }
 
-  [Fact]
+  [StateScenarioFact("idle")]
   public async Task TestIdleState()
   {
     // Setup: Moonraker printer should be connected but not printing.
     var machine = CreateMachine();
-    var provider = new MoonrakerMachineProvider();
+    var provider = new MoonrakerMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
     Assert.Equal(MachineState.Idle, status.State);
   }
 
-  [Fact]
+  [StateScenarioFact("printing")]
   public async Task TestPrintingState()
   {
     // Setup: Moonraker printer should be actively printing a job.
     var machine = CreateMachine();
-    var provider = new MoonrakerMachineProvider();
+    var provider = new MoonrakerMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 

@@ -7,7 +7,7 @@ with Overseer, enabling real-time monitoring and control via the printer's WebSo
 
 > **Note:** This plugin is compatible with any printer running the Moonraker API, such as those
 > using [Klipper](https://www.klipper3d.org/) firmware. It has been tested with printers running
-> Moonraker via web interfaces like Mainsail and Fluidd.
+> Moonraker via web interface Mainsail.
 
 ## Configuration
 

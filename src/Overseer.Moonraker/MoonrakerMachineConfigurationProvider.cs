@@ -1,4 +1,4 @@
-using System.Net.Http;
+using System.Globalization;
 using System.Net.Http.Json;
 using Overseer.Moonraker.Models;
 using Overseer.Server.Integration.Common;
@@ -6,9 +6,11 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.Moonraker;
 
-public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClientFactory) : IMachineConfigurationProvider<MoonrakerMachine>
+public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachineConfigurationProvider
 {
-  public async Task<MoonrakerMachine> Configure(Machine machine)
+  public string MachineType => "Moonraker";
+
+  public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new MoonrakerMachine(machine);
 
@@ -17,45 +19,69 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
       throw new OverseerException("invalid_request");
     }
 
-    updatedMachine.Url = new UriBuilder(updatedMachine.IpAddress)
+    // Accept a bare address, an address with a port (e.g. "192.168.1.100:7125") or a full
+    // reverse-proxy URL, and resolve one endpoint that both the API and the websocket use.
+    var url = MoonrakerEndpoint.TryBuildHttpUrl(updatedMachine.IpAddress);
+    if (url is null)
     {
-      Path = "/",
-      Scheme = "http",
-      Port = 80,
-    }.Uri.ToString();
+      throw new OverseerException("invalid_request");
+    }
 
-    var client = httpClientFactory.CreateClient();
+    updatedMachine.Url = url;
 
-    // Detect extruders and heaters
     var tools = new List<MachineTool>();
-    var objectsUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/list" }.Uri;
-    var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri);
-    var extruderObjects = printerObjectList?.Result?.Objects.Where(x => x.StartsWith("extruder"));
+    var heaterObjectNames = new Dictionary<int, string>();
+
+    // Detect extruders. Klipper also exposes objects such as "extruder_stepper <name>", which are
+    // not heaters, so only "extruder" and numerically suffixed extruders are accepted.
+    var objectsUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "printer/objects/list");
+    var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri, cancellationToken);
+    var extruderObjects = printerObjectList?.Result?.Objects.Select(x => x.Trim()).Where(x => x.StartsWith("extruder"));
     if (extruderObjects != null)
     {
       foreach (var x in extruderObjects)
       {
-        var index = x == "extruder" ? 0 : int.Parse(x.Replace("extruder", string.Empty));
+        var suffix = x.Substring("extruder".Length);
+        var index = suffix.Length == 0 ? 0 : int.TryParse(suffix, out var parsed) ? parsed : -1;
+        if (index < 0)
+          continue;
+
         tools.Add(new MachineTool(MachineToolType.Extruder, index));
       }
     }
 
-    var heatersUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/query", Query = "heaters" }.Uri;
-    var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri);
+    // Detect heaters, keeping each object's name so temperature lookups do not depend on list order.
+    var heatersUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "printer/objects/query?heaters");
+    var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri, cancellationToken);
     var availableHeaters = heaters?.Result?.Status?.Heaters?.AvailableHeaters;
     if (availableHeaters is not null)
     {
-      foreach (var heater in availableHeaters)
+      var extruderIndices = tools.Where(t => t.ToolType == MachineToolType.Extruder).Select(t => t.Index).ToHashSet();
+      var nextHeaterIndex = 0;
+
+      foreach (var heater in availableHeaters.Select(x => x.Trim()).Where(x => x.Length > 0).Distinct())
       {
-        var index = availableHeaters.IndexOf(heater);
-        if (heater == "heater_bed")
+        // An extruder heater shares its index with the matching extruder tool; everything else
+        // (heater_bed, heater_generic, ...) gets its own index.
+        int index;
+        var isNumberedExtruder = heater.StartsWith("extruder", StringComparison.Ordinal);
+        var extruderSuffix = isNumberedExtruder ? heater["extruder".Length..] : string.Empty;
+        isNumberedExtruder = isNumberedExtruder && (extruderSuffix.Length == 0 || int.TryParse(extruderSuffix, out _));
+
+        if (isNumberedExtruder)
         {
-          tools.Add(new MachineTool(MachineToolType.Heater, index, "bed"));
+          index = extruderSuffix.Length == 0 ? 0 : int.Parse(extruderSuffix, CultureInfo.InvariantCulture);
         }
         else
         {
-          tools.Add(new MachineTool(MachineToolType.Heater, index));
+          while (extruderIndices.Contains(nextHeaterIndex))
+            nextHeaterIndex++;
+
+          index = nextHeaterIndex++;
         }
+
+        tools.Add(heater == "heater_bed" ? new MachineTool(MachineToolType.Heater, index, "bed") : new MachineTool(MachineToolType.Heater, index));
+        heaterObjectNames[index] = heater;
       }
     }
 
@@ -64,9 +90,14 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
       updatedMachine.Tools = tools;
     }
 
+    if (heaterObjectNames.Count != 0)
+    {
+      updatedMachine.HeaterObjectNames = heaterObjectNames;
+    }
+
     // Detect webcams
-    var camerasUri = new UriBuilder(updatedMachine.Url) { Path = "server/webcams/list" }.Uri;
-    var cameras = await client.GetFromJsonAsync<CameraListResponse>(camerasUri);
+    var camerasUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "server/webcams/list");
+    var cameras = await client.GetFromJsonAsync<CameraListResponse>(camerasUri, cancellationToken);
     if (cameras?.Result?.Webcams?.Count > 0)
     {
       // If this is an update, and a webcam in the list is already selected, keep it
@@ -79,7 +110,9 @@ public class MoonrakerMachineConfigurationProvider(IHttpClientFactory httpClient
 
       // Always update the list of available cameras.
       // Multiple cameras are supported; if the first one isn't the main camera, allow the user to select another one.
-      updatedMachine.AvailableWebCams = cameras.Result.Webcams.ToDictionary(x => x.Name!, x => new Uri(new Uri(updatedMachine.Url), x.StreamUrl).ToString());
+      updatedMachine.AvailableWebcams = cameras
+        .Result.Webcams.Where(x => !string.IsNullOrWhiteSpace(x.Name) && !string.IsNullOrWhiteSpace(x.StreamUrl))
+        .ToDictionary(x => x.Name!, x => new Uri(new Uri(updatedMachine.Url), x.StreamUrl).ToString());
     }
 
     return updatedMachine;
