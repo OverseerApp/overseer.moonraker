@@ -45,7 +45,7 @@ public class MoonrakerIntegrationTests
   {
     // Setup: Moonraker printer should be connected but not printing.
     var machine = CreateMachine();
-    var provider = new MoonrakerMachineProvider();
+    var provider = new MoonrakerMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -57,7 +57,7 @@ public class MoonrakerIntegrationTests
   {
     // Setup: Moonraker printer should be actively printing a job.
     var machine = CreateMachine();
-    var provider = new MoonrakerMachineProvider();
+    var provider = new MoonrakerMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 

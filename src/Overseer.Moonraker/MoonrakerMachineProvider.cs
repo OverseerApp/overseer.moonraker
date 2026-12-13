@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Timers;
 using Newtonsoft.Json.Linq;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 using Timer = System.Timers.Timer;
 
@@ -14,8 +15,9 @@ namespace Overseer.Moonraker;
 /// One instance per configured machine. All timers and sockets are torn down by
 /// <see cref="StopAsync"/>, and no member is <c>async void</c> that can leak an exception into the host.
 /// </summary>
-public sealed class MoonrakerMachineProvider : IMachineProvider
+public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvider
 {
+  readonly IPluginLogger _log = log;
   readonly SemaphoreSlim _statusSemaphore = new(1, 1);
   readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
 
@@ -77,9 +79,9 @@ public sealed class MoonrakerMachineProvider : IMachineProvider
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Stopping", timeout.Token);
       }
-      catch
+      catch (Exception ex)
       {
-        // Ignore errors during graceful close
+        _log.Warn($"Failed to gracefully close WebSocket: {ex.Message}");
       }
     }
 
@@ -141,7 +143,7 @@ public sealed class MoonrakerMachineProvider : IMachineProvider
     {
       // This callback is the one place an exception could still escape into the host, so swallow it
       // and let the next tick retry.
-      Console.Error.WriteLine($"Moonraker timer tick failed: {ex}");
+      _log.Error("Moonraker timer tick failed", ex);
     }
   }
 
@@ -169,11 +171,15 @@ public sealed class MoonrakerMachineProvider : IMachineProvider
         return;
 
       await _webSocket.ConnectAsync(webSocketUri, _cancellationTokenSource.Token);
+      _log.Info($"Connected to Moonraker at {webSocketUri}");
       await OnConnected();
       await ReceiveLoop();
     }
-    catch
+    catch (Exception ex)
     {
+      if (!_stopped)
+        _log.Error("WebSocket connection failed", ex);
+
       _webSocket?.Dispose();
       _webSocket = null;
     }
@@ -397,9 +403,10 @@ public sealed class MoonrakerMachineProvider : IMachineProvider
       var buffer = Encoding.UTF8.GetBytes(json);
       await _webSocket.SendAsync(new ArraySegment<byte>(buffer), WebSocketMessageType.Text, true, cancellationToken);
     }
-    catch
+    catch (Exception ex)
     {
-      // Ignore send errors; the receive loop or timer will handle reconnection
+      // The receive loop or timer handles reconnection.
+      _log.Error($"Failed to send message: {method}", ex);
     }
   }
 }
