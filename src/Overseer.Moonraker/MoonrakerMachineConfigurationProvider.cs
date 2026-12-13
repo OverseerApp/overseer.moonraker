@@ -34,7 +34,7 @@ public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachine
 
     // Detect extruders. Klipper also exposes objects such as "extruder_stepper <name>", which are
     // not heaters, so only "extruder" and numerically suffixed extruders are accepted.
-    var objectsUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/list" }.Uri;
+    var objectsUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "printer/objects/list");
     var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri, cancellationToken);
     var extruderObjects = printerObjectList?.Result?.Objects.Select(x => x.Trim()).Where(x => x.StartsWith("extruder"));
     if (extruderObjects != null)
@@ -51,7 +51,7 @@ public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachine
     }
 
     // Detect heaters, keeping each object's name so temperature lookups do not depend on list order.
-    var heatersUri = new UriBuilder(updatedMachine.Url) { Path = "printer/objects/query", Query = "heaters" }.Uri;
+    var heatersUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "printer/objects/query?heaters");
     var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri, cancellationToken);
     var availableHeaters = heaters?.Result?.Status?.Heaters?.AvailableHeaters;
     if (availableHeaters is not null)
@@ -96,7 +96,7 @@ public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachine
     }
 
     // Detect webcams
-    var camerasUri = new UriBuilder(updatedMachine.Url) { Path = "server/webcams/list" }.Uri;
+    var camerasUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "server/webcams/list");
     var cameras = await client.GetFromJsonAsync<CameraListResponse>(camerasUri, cancellationToken);
     if (cameras?.Result?.Webcams?.Count > 0)
     {

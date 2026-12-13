@@ -110,7 +110,10 @@ public record MoonrakerMachine : Machine
   {
     get
     {
-      var wsUrl = MoonrakerEndpoint.TryBuildWebSocketUrl(Url);
+      // Url is normally populated by the configuration provider, but a machine that has not been
+      // reconfigured since (or a test fixture that only sets IpAddress) still has to connect, so
+      // resolve the endpoint from the address when the cached URL is missing or unusable.
+      var wsUrl = MoonrakerEndpoint.TryBuildWebSocketUrl(Url) ?? MoonrakerEndpoint.TryBuildWebSocketUrl(MoonrakerEndpoint.TryBuildHttpUrl(IpAddress));
       if (wsUrl is null || !Uri.TryCreate(wsUrl, UriKind.Absolute, out var uri))
         return null;
 

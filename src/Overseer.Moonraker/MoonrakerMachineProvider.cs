@@ -30,6 +30,11 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
   Task _connectionTask = Task.CompletedTask;
+
+  // Guards _connectionTask and the "a loop is already running" flag so a timer reconnect cannot
+  // overwrite the task StopAsync needs to await.
+  readonly object _connectionLock = new();
+  bool _connectionRunning;
   IMachineStatusSink? _sink;
   MachineStatus? _lastStatus;
   DateTime? _lastStatusUpdate;
@@ -59,7 +64,11 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     _timer.Start();
 
     _stopped = false;
-    _connectionTask = Connect();
+    lock (_connectionLock)
+    {
+      _connectionRunning = true;
+      _connectionTask = TrackedConnectAsync();
+    }
 
     return ValueTask.CompletedTask;
   }
@@ -93,9 +102,15 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     // Await the receive loop and anything it was publishing before releasing its resources; a
     // publication still suspended on the sink would otherwise outlive shutdown and keep the
     // connection semaphore held, blocking an immediate restart.
+    Task connectionTask;
+    lock (_connectionLock)
+    {
+      connectionTask = _connectionTask;
+    }
+
     try
     {
-      await _connectionTask;
+      await connectionTask;
     }
     catch (OperationCanceledException)
     {
@@ -106,7 +121,10 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     }
     finally
     {
-      _connectionTask = Task.CompletedTask;
+      lock (_connectionLock)
+      {
+        _connectionTask = Task.CompletedTask;
+      }
     }
 
     _webSocket?.Dispose();
@@ -160,9 +178,20 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
       if (_webSocket == null || _webSocket.State != WebSocketState.Open)
       {
-        // Track the reconnect so StopAsync can await it too.
-        _connectionTask = Connect();
-        await _connectionTask;
+        // Track the reconnect so StopAsync can await it too. Only start one loop at a time so a
+        // second tick cannot overwrite the task shutdown is waiting on.
+        Task connectionTask;
+        lock (_connectionLock)
+        {
+          if (_connectionRunning)
+            return;
+
+          _connectionRunning = true;
+          connectionTask = TrackedConnectAsync();
+          _connectionTask = connectionTask;
+        }
+
+        await connectionTask;
       }
     }
     catch (Exception ex)
@@ -170,6 +199,21 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
       // This callback is the one place an exception could still escape into the host, so swallow it
       // and let the next tick retry.
       _log.Error("Moonraker timer tick failed", ex);
+    }
+  }
+
+  async Task TrackedConnectAsync()
+  {
+    try
+    {
+      await Connect();
+    }
+    finally
+    {
+      lock (_connectionLock)
+      {
+        _connectionRunning = false;
+      }
     }
   }
 
@@ -328,6 +372,29 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     }
   }
 
+  // Reproduces the pre-mapping naming scheme for machines configured without HeaterObjectNames:
+  // "heater_bed" for the bed, and extruder / extruder1 / ... for the remaining heaters in the order
+  // they were discovered.
+  static Dictionary<int, string> BuildFallbackObjectNames(IEnumerable<MachineTool> heaterTools)
+  {
+    var names = new Dictionary<int, string>();
+    var extruderCount = 0;
+
+    foreach (var tool in heaterTools)
+    {
+      if (tool.Name == "bed")
+      {
+        names[tool.Index] = "heater_bed";
+        continue;
+      }
+
+      names[tool.Index] = extruderCount == 0 ? "extruder" : $"extruder{extruderCount}";
+      extruderCount++;
+    }
+
+    return names;
+  }
+
   async Task ProcessStatusUpdate(JObject update)
   {
     if (_machine is null)
@@ -354,16 +421,20 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     var heaterObjectNames = _machine.HeaterObjectNames;
     var heaterTools = _machine.Tools.Where(x => x.ToolType == MachineToolType.Heater).ToList();
 
+    // A machine configured before the mapping existed has no recorded names. Its indices came from
+    // the order available_heaters were listed in, so number the non-bed heaters in that same list
+    // order; deriving the name from the index would look for extruder1 on a single-nozzle machine
+    // whose nozzle happened to be listed second.
+    var fallbackObjectNames = heaterObjectNames.Count > 0 ? [] : BuildFallbackObjectNames(heaterTools);
+
     foreach (var heaterTool in heaterTools)
     {
       var objectName =
         heaterObjectNames.TryGetValue(heaterTool.Index, out var recorded)
           ? recorded
-          : heaterTool.Name == "bed"
-            ? "heater_bed"
-            : heaterTool.Index == 0
-              ? "extruder"
-              : $"extruder{heaterTool.Index}";
+          : fallbackObjectNames.TryGetValue(heaterTool.Index, out var fallback)
+            ? fallback
+            : "extruder";
 
       var current = update[objectName];
       if (current is not null)
@@ -424,9 +495,11 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
     try
     {
-      await sink.PublishAsync(status);
+      // Pass the connection lifetime token so a backpressured sink can observe shutdown; otherwise a
+      // publication suspended on the sink would keep StopAsync waiting indefinitely.
+      await sink.PublishAsync(status, _cancellationTokenSource?.Token ?? CancellationToken.None);
     }
-    catch
+    catch when (!(_cancellationTokenSource?.IsCancellationRequested ?? false))
     {
       // A failed publish must not break the receive loop; the next tick re-emits.
     }
