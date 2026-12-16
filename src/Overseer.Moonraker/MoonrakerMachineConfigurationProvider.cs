@@ -6,11 +6,40 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.Moonraker;
 
-public class MoonrakerMachineConfigurationProvider(HttpClient client) : IMachineConfigurationProvider
+public class MoonrakerMachineConfigurationProvider : IMachineConfigurationProvider
 {
+  readonly Func<HttpClient> _httpClientFactory;
+  readonly bool _ownsClient;
+
+  public MoonrakerMachineConfigurationProvider(Func<HttpClient> httpClientFactory)
+  {
+    _httpClientFactory = httpClientFactory;
+    _ownsClient = true;
+  }
+
+  public MoonrakerMachineConfigurationProvider(HttpClient client)
+  {
+    _httpClientFactory = () => client;
+    _ownsClient = false;
+  }
+
   public string MachineType => "Moonraker";
 
   public async Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
+  {
+    var client = _httpClientFactory();
+    try
+    {
+      return await ConfigureCoreAsync(client, machine, cancellationToken);
+    }
+    finally
+    {
+      if (_ownsClient)
+        client.Dispose();
+    }
+  }
+
+  async Task<Machine> ConfigureCoreAsync(HttpClient client, Machine machine, CancellationToken cancellationToken)
   {
     var updatedMachine = new MoonrakerMachine(machine);
 

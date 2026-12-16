@@ -15,7 +15,7 @@ namespace Overseer.Moonraker;
 /// One instance per configured machine. All timers and sockets are torn down by
 /// <see cref="StopAsync"/>, and no member is <c>async void</c> that can leak an exception into the host.
 /// </summary>
-public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvider
+public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>? httpClientFactory = null) : IMachineProvider
 {
   readonly IPluginLogger _log = log;
   readonly SemaphoreSlim _statusSemaphore = new(1, 1);
@@ -27,6 +27,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
   MoonrakerMachine? _machine;
   Timer? _timer;
+  HttpClient? _httpClient;
   ClientWebSocket? _webSocket;
   CancellationTokenSource? _cancellationTokenSource;
   Task _connectionTask = Task.CompletedTask;
@@ -50,13 +51,18 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
   public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) => SendMessage("printer.print.cancel", new { }, cancellationToken);
 
-  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
+  public async ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
     ArgumentNullException.ThrowIfNull(machine);
     ArgumentNullException.ThrowIfNull(sink);
 
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
+
     _machine = machine as MoonrakerMachine ?? new MoonrakerMachine(machine);
     _sink = sink;
+    _lastStatus = null;
+    _lastStatusUpdate = null;
 
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
@@ -69,8 +75,6 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
       _connectionRunning = true;
       _connectionTask = TrackedConnectAsync();
     }
-
-    return ValueTask.CompletedTask;
   }
 
   public async ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -129,6 +133,8 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
 
     _webSocket?.Dispose();
     _webSocket = null;
+    _httpClient?.Dispose();
+    _httpClient = null;
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = null;
     _sink = null;
@@ -152,23 +158,28 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
     {
       bool shouldResend = false;
       MachineStatus? statusToResend = null;
+      var isConnected = _webSocket is { State: WebSocketState.Open };
 
-      await _statusSemaphore.WaitAsync();
-      try
+      if (isConnected)
       {
-        if (
-          _lastStatus != null
-          && _lastStatusUpdate.HasValue
-          && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds > (_timer?.Interval ?? 0)
-        )
+        await _statusSemaphore.WaitAsync();
+        try
         {
-          shouldResend = true;
-          statusToResend = _lastStatus;
+          if (
+            _lastStatus is { State: not MachineState.Offline }
+            && _lastStatusUpdate.HasValue
+            && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds >= (_timer?.Interval ?? 0)
+          )
+          {
+            shouldResend = true;
+            statusToResend = _lastStatus;
+            _lastStatusUpdate = DateTime.UtcNow;
+          }
         }
-      }
-      finally
-      {
-        _statusSemaphore.Release();
+        finally
+        {
+          _statusSemaphore.Release();
+        }
       }
 
       if (shouldResend && statusToResend != null)
@@ -240,23 +251,57 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
       if (webSocketUri == null)
         return;
 
-      await _webSocket.ConnectAsync(webSocketUri, _cancellationTokenSource.Token);
+      _httpClient ??= httpClientFactory?.Invoke();
+      if (_httpClient is not null)
+        await _webSocket.ConnectAsync(webSocketUri, _httpClient, _cancellationTokenSource.Token);
+      else
+        await _webSocket.ConnectAsync(webSocketUri, _cancellationTokenSource.Token);
+
       _log.Info($"Connected to Moonraker at {webSocketUri}");
       await OnConnected();
       await ReceiveLoop();
+
+      if (!_stopped)
+        await PublishOfflineAsync();
     }
     catch (Exception ex)
     {
-      if (!_stopped)
-        _log.Error("WebSocket connection failed", ex);
-
       _webSocket?.Dispose();
       _webSocket = null;
+
+      if (!_stopped)
+      {
+        _log.Error("WebSocket connection failed", ex);
+        await PublishOfflineAsync();
+      }
     }
     finally
     {
       _connectionSemaphore.Release();
     }
+  }
+
+  async Task PublishOfflineAsync()
+  {
+    if (_machine is null || _stopped)
+      return;
+
+    var offline = new MachineStatus { MachineId = _machine.Id, State = MachineState.Offline };
+    await _statusSemaphore.WaitAsync();
+    try
+    {
+      if (_lastStatus is not null && _lastStatus.Equals(offline))
+        return;
+
+      _lastStatus = offline;
+      _lastStatusUpdate = DateTime.UtcNow;
+    }
+    finally
+    {
+      _statusSemaphore.Release();
+    }
+
+    await PublishAsync(offline);
   }
 
   async Task OnConnected()
@@ -327,7 +372,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log) : IMachineProvid
       {
         receiveResult = await _webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), _cancellationTokenSource.Token);
         if (receiveResult.MessageType == WebSocketMessageType.Close)
-          break;
+          return;
         ms.Write(buffer, 0, receiveResult.Count);
       } while (!receiveResult.EndOfMessage);
 
