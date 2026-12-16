@@ -18,7 +18,6 @@ namespace Overseer.Moonraker;
 public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>? httpClientFactory = null) : IMachineProvider
 {
   readonly IPluginLogger _log = log;
-  readonly SemaphoreSlim _statusSemaphore = new(1, 1);
   readonly SemaphoreSlim _connectionSemaphore = new(1, 1);
 
   // ClientWebSocket allows only one outstanding SendAsync, so message-id allocation and the send
@@ -37,8 +36,22 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
   readonly object _connectionLock = new();
   bool _connectionRunning;
   IMachineStatusSink? _sink;
-  MachineStatus? _lastStatus;
-  DateTime? _lastStatusUpdate;
+
+  // Owns deduplication, delivery order, and retry. Selecting a heartbeat status and then publishing it
+  // without a single gate let a tick capture an online status and be overtaken by the offline
+  // transition, so the sink received Offline followed by Idle/Operational for a printer that had
+  // disconnected.
+  MachineStatusPublisher? _publisher;
+
+  // Cancelled by StopAsync only, so a sink applying backpressure can be released during shutdown rather
+  // than only when the socket drops.
+  CancellationTokenSource? _lifetimeCts;
+  CancellationToken LifetimeToken => _lifetimeCts?.Token ?? CancellationToken.None;
+
+  // When the last heartbeat re-emit happened, so the timer refreshes at the polling interval rather
+  // than on every tick.
+  DateTime _lastHeartbeat;
+
   long? _connectionId;
   int _messageId;
   bool _stopped = true;
@@ -61,8 +74,15 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
 
     _machine = machine as MoonrakerMachine ?? new MoonrakerMachine(machine);
     _sink = sink;
-    _lastStatus = null;
-    _lastStatusUpdate = null;
+
+    _lifetimeCts?.Cancel();
+    _lifetimeCts?.Dispose();
+    _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+    // Fresh publisher per session so a restart does not suppress its first status as a duplicate of the
+    // previous session's last one. Resolves the sink lazily and yields null once stopped.
+    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, machine.Id, _log);
+    _lastHeartbeat = DateTime.UtcNow;
 
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
@@ -84,6 +104,10 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
 
     _stopped = true;
     StopTimer();
+
+    // Cancel both tokens before awaiting the loop: the connection token ends the receive loop, and the
+    // lifetime token releases any publication the loop is suspended on.
+    _lifetimeCts?.Cancel();
 
     if (_cancellationTokenSource is not null)
     {
@@ -131,13 +155,31 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
       }
     }
 
+    // Belt and braces: drain anything a publication started outside the loop left behind before the sink
+    // is dropped. Bounded, because a sink that ignores cancellation must not stall a monitoring restart.
+    if (_publisher is not null)
+    {
+      using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+      try
+      {
+        await _publisher.DrainAsync(drainTimeout.Token);
+      }
+      catch (OperationCanceledException)
+      {
+        _log.Warn("Timed out waiting for Moonraker status publications to finish");
+      }
+    }
+
     _webSocket?.Dispose();
     _webSocket = null;
     _httpClient?.Dispose();
     _httpClient = null;
     _cancellationTokenSource?.Dispose();
     _cancellationTokenSource = null;
+    _publisher = null;
     _sink = null;
+    _lifetimeCts?.Dispose();
+    _lifetimeCts = null;
   }
 
   public async ValueTask DisposeAsync() => await StopAsync();
@@ -156,35 +198,27 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
   {
     try
     {
-      bool shouldResend = false;
-      MachineStatus? statusToResend = null;
+      var publisher = _publisher;
       var isConnected = _webSocket is { State: WebSocketState.Open };
 
-      if (isConnected)
+      if (publisher is not null)
       {
-        await _statusSemaphore.WaitAsync();
-        try
+        // Retry a status the sink never accepted, regardless of socket state. A failed Offline is exactly
+        // the case where no newer status will arrive on its own, so without this the host keeps showing
+        // the printer as online for the whole outage.
+        if (publisher.NeedsRetry)
         {
-          if (
-            _lastStatus is { State: not MachineState.Offline }
-            && _lastStatusUpdate.HasValue
-            && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds >= (_timer?.Interval ?? 0)
-          )
-          {
-            shouldResend = true;
-            statusToResend = _lastStatus;
-            _lastStatusUpdate = DateTime.UtcNow;
-          }
+          await publisher.RepublishAsync(LifetimeToken);
         }
-        finally
+        else if (isConnected
+          && publisher.LastPublished is { State: not MachineState.Offline }
+          && DateTime.UtcNow - _lastHeartbeat >= TimeSpan.FromMilliseconds(_timer?.Interval ?? 0))
         {
-          _statusSemaphore.Release();
+          // Periodically re-emit while connected, as the polling contract requires for real-time
+          // providers. Refresh bypasses duplicate suppression, which would otherwise drop it.
+          _lastHeartbeat = DateTime.UtcNow;
+          await publisher.RefreshAsync(LifetimeToken);
         }
-      }
-
-      if (shouldResend && statusToResend != null)
-      {
-        await PublishAsync(statusToResend);
       }
 
       if (_webSocket == null || _webSocket.State != WebSocketState.Open)
@@ -283,25 +317,24 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
 
   async Task PublishOfflineAsync()
   {
-    if (_machine is null || _stopped)
+    var publisher = _publisher;
+    if (_machine is null || _stopped || publisher is null)
       return;
 
-    var offline = new MachineStatus { MachineId = _machine.Id, State = MachineState.Offline };
-    await _statusSemaphore.WaitAsync();
-    try
+    // Drain first so a status captured before the disconnect cannot be delivered after Offline. Bounded,
+    // because this runs from the connection loop and a stuck sink must not wedge teardown.
+    using (var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
     {
-      if (_lastStatus is not null && _lastStatus.Equals(offline))
-        return;
-
-      _lastStatus = offline;
-      _lastStatusUpdate = DateTime.UtcNow;
-    }
-    finally
-    {
-      _statusSemaphore.Release();
+      try
+      {
+        await publisher.DrainAsync(drainTimeout.Token);
+      }
+      catch (OperationCanceledException)
+      {
+      }
     }
 
-    await PublishAsync(offline);
+    await publisher.PublishOfflineAsync(LifetimeToken);
   }
 
   async Task OnConnected()
@@ -458,7 +491,12 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
       };
     }
 
-    var nextStatus = new MachineStatus { MachineId = _machine.Id, State = nextState ?? _lastStatus?.State ?? MachineState.Idle };
+    // The most recent status this provider produced, used to carry forward values Moonraker omits from
+    // a partial update. LastRequested rather than LastPublished: a status still waiting on the sink is
+    // still the best knowledge available about the printer.
+    var lastStatus = _publisher?.LastRequested;
+
+    var nextStatus = new MachineStatus { MachineId = _machine.Id, State = nextState ?? lastStatus?.State ?? MachineState.Idle };
 
     // Read each heater from the Moonraker object recorded for it. Reconstructing names from the
     // tool's position assigns nozzle readings to the wrong tool when objects are discovered out of
@@ -484,7 +522,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
       var current = update[objectName];
       if (current is not null)
       {
-        var last = _lastStatus?.Temperatures.GetValueOrDefault(heaterTool.Index);
+        var last = lastStatus?.Temperatures.GetValueOrDefault(heaterTool.Index);
         nextStatus.Temperatures[heaterTool.Index] = new MachineTemperatureStatus
         {
           HeaterIndex = heaterTool.Index,
@@ -492,7 +530,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
           Target = current["target"]?.Value<float>() ?? last?.Target ?? 0,
         };
       }
-      else if (_lastStatus?.Temperatures.TryGetValue(heaterTool.Index, out var previous) == true)
+      else if (lastStatus?.Temperatures.TryGetValue(heaterTool.Index, out var previous) == true)
       {
         nextStatus.Temperatures[heaterTool.Index] = previous;
       }
@@ -500,12 +538,12 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
 
     if (nextStatus.State != MachineState.Idle)
     {
-      var elapsed = printStats?["total_duration"]?.Value<int>() ?? _lastStatus?.ElapsedJobTime ?? 0;
+      var elapsed = printStats?["total_duration"]?.Value<int>() ?? lastStatus?.ElapsedJobTime ?? 0;
       var progress = update["display_status"]?["progress"] != null
         ? update["display_status"]!["progress"]!.Value<float>() * 100
-        : _lastStatus?.Progress ?? 0;
+        : lastStatus?.Progress ?? 0;
 
-      var estimated = progress > 0 ? (int)((elapsed / (progress / 100.0f)) - elapsed) : _lastStatus?.EstimatedTimeRemaining ?? 0;
+      var estimated = progress > 0 ? (int)((elapsed / (progress / 100.0f)) - elapsed) : lastStatus?.EstimatedTimeRemaining ?? 0;
 
       nextStatus = nextStatus with
       {
@@ -515,39 +553,17 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
       };
     }
 
-    await _statusSemaphore.WaitAsync();
-    try
-    {
-      if (_lastStatus is not null && _lastStatus.Equals(nextStatus))
-        return;
-
-      _lastStatus = nextStatus;
-      _lastStatusUpdate = DateTime.UtcNow;
-    }
-    finally
-    {
-      _statusSemaphore.Release();
-    }
-
-    await PublishAsync(nextStatus);
-  }
-
-  async Task PublishAsync(MachineStatus status)
-  {
-    var sink = _sink;
-    if (sink is null)
+    var publisher = _publisher;
+    if (publisher is null)
       return;
 
-    try
-    {
-      // Pass the connection lifetime token so a backpressured sink can observe shutdown; otherwise a
-      // publication suspended on the sink would keep StopAsync waiting indefinitely.
-      await sink.PublishAsync(status, _cancellationTokenSource?.Token ?? CancellationToken.None);
-    }
-    catch when (!(_cancellationTokenSource?.IsCancellationRequested ?? false))
-    {
-      // A failed publish must not break the receive loop; the next tick re-emits.
-    }
+    // Lifetime token, not the connection's: the connection token is cancelled on every disconnect, which
+    // would abandon a status that still needs delivering and would not help shutdown at all.
+    await publisher.PublishAsync(nextStatus, LifetimeToken);
+
+    // A status that just arrived counts as the periodic refresh, so the heartbeat only re-emits when the
+    // printer has been quiet for a full interval.
+    _lastHeartbeat = DateTime.UtcNow;
   }
 
   /// <summary>
