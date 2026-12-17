@@ -48,10 +48,6 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
   CancellationTokenSource? _lifetimeCts;
   CancellationToken LifetimeToken => _lifetimeCts?.Token ?? CancellationToken.None;
 
-  // When the last heartbeat re-emit happened, so the timer refreshes at the polling interval rather
-  // than on every tick.
-  DateTime _lastHeartbeat;
-
   long? _connectionId;
   int _messageId;
   bool _stopped = true;
@@ -80,9 +76,11 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
     // Fresh publisher per session so a restart does not suppress its first status as a duplicate of the
-    // previous session's last one. Resolves the sink lazily and yields null once stopped.
-    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, machine.Id, _log);
-    _lastHeartbeat = DateTime.UtcNow;
+    // previous session's last one. The lazy selector drops a publication racing teardown, but on its own
+    // it cannot retire this publisher: StartAsync overwrites _sink and clears _stopped, so a callback
+    // dispatched before StopAsync would resolve the *new* session's sink and deliver stale state into a
+    // live machine. The session token makes this publisher permanently dead once its session is cancelled.
+    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
 
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
@@ -212,11 +210,14 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
         }
         else if (isConnected
           && publisher.LastPublished is { State: not MachineState.Offline }
-          && DateTime.UtcNow - _lastHeartbeat >= TimeSpan.FromMilliseconds(_timer?.Interval ?? 0))
+          // Paced from the last status the sink actually accepted, not from the last notification
+          // received. PublishAsync suppresses a status equal to the last one delivered, so frequent
+          // ignored notifications (system_stats is subscribed but unmapped) would keep postponing the
+          // refresh forever and a connected idle printer would look offline.
+          && QuietLongEnough(publisher))
         {
           // Periodically re-emit while connected, as the polling contract requires for real-time
           // providers. Refresh bypasses duplicate suppression, which would otherwise drop it.
-          _lastHeartbeat = DateTime.UtcNow;
           await publisher.RefreshAsync(LifetimeToken);
         }
       }
@@ -560,11 +561,15 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     // Lifetime token, not the connection's: the connection token is cancelled on every disconnect, which
     // would abandon a status that still needs delivering and would not help shutdown at all.
     await publisher.PublishAsync(nextStatus, LifetimeToken);
-
-    // A status that just arrived counts as the periodic refresh, so the heartbeat only re-emits when the
-    // printer has been quiet for a full interval.
-    _lastHeartbeat = DateTime.UtcNow;
   }
+
+  /// <summary>
+  /// True when nothing has reached the sink for a full polling interval, so a keep-alive is due.
+  /// Never delivered counts as quiet: the first status must go out immediately.
+  /// </summary>
+  bool QuietLongEnough(MachineStatusPublisher publisher) =>
+    publisher.LastDeliveredAt is not { } delivered
+      || DateTime.UtcNow - delivered >= TimeSpan.FromMilliseconds(_timer?.Interval ?? 0);
 
   /// <summary>
   /// Sends a JSON-RPC request. Failures and caller cancellation are propagated so a control
