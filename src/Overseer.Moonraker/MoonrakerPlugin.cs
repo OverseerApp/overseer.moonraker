@@ -36,10 +36,11 @@ public sealed class MoonrakerPlugin : IOverseerPlugin
 
   public IReadOnlyList<MachineTypeDescriptor> GetMachineTypes() => MachineTypeDescriptorBuilder.FromAssembly(GetType().Assembly);
 
-  public IMachineProvider? CreateProvider(string machineType) => machineType == "Moonraker" ? new MoonrakerMachineProvider(_context.Logs) : null;
+  public IMachineProvider? CreateProvider(string machineType) =>
+    machineType == "Moonraker" ? new MoonrakerMachineProvider(_context.Logs, () => _context.CreateHttpClient()) : null;
 
   public IMachineConfigurationProvider? CreateConfigurationProvider(string machineType) =>
-    machineType == "Moonraker" ? new MoonrakerMachineConfigurationProvider(_context.CreateHttpClient()) : null;
+    machineType == "Moonraker" ? new MoonrakerMachineConfigurationProvider(() => _context.CreateHttpClient()) : null;
 
   public async ValueTask DisposeAsync() => await ValueTask.CompletedTask;
 }
