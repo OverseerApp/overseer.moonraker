@@ -80,18 +80,21 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     // it cannot retire this publisher: StartAsync overwrites _sink and clears _stopped, so a callback
     // dispatched before StopAsync would resolve the *new* session's sink and deliver stale state into a
     // live machine. The session token makes this publisher permanently dead once its session is cancelled.
-    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
+    var publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
+    _publisher = publisher;
 
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
-    _timer.Elapsed += OnTimerElapsed;
+    // Bind the tick to this session's publisher rather than letting it read the field when it runs: a
+    // tick already in flight when StopAsync returns would otherwise act on the replacement session.
+    _timer.Elapsed += (_, _) => OnTimerElapsed(publisher);
     _timer.Start();
 
     _stopped = false;
     lock (_connectionLock)
     {
       _connectionRunning = true;
-      _connectionTask = TrackedConnectAsync();
+      _connectionTask = TrackedConnectAsync(publisher);
     }
   }
 
@@ -187,39 +190,40 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     if (_timer is null)
       return;
 
-    _timer.Elapsed -= OnTimerElapsed;
+    // Disposing is enough to stop the callback: the handler is a closure over this session's publisher,
+    // so there is no method group to subtract, and a disposed timer raises no further ticks.
     _timer.Dispose();
     _timer = null;
   }
 
-  async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
+  async void OnTimerElapsed(MachineStatusPublisher publisher)
   {
     try
     {
-      var publisher = _publisher;
+      // A tick that lands after this session was retired must not act on whatever session replaced it.
+      if (publisher.IsSessionDead)
+        return;
+
       var isConnected = _webSocket is { State: WebSocketState.Open };
 
-      if (publisher is not null)
+      // Retry a status the sink never accepted, regardless of socket state. A failed Offline is exactly
+      // the case where no newer status will arrive on its own, so without this the host keeps showing
+      // the printer as online for the whole outage.
+      if (publisher.NeedsRetry)
       {
-        // Retry a status the sink never accepted, regardless of socket state. A failed Offline is exactly
-        // the case where no newer status will arrive on its own, so without this the host keeps showing
-        // the printer as online for the whole outage.
-        if (publisher.NeedsRetry)
-        {
-          await publisher.RepublishAsync(LifetimeToken);
-        }
-        else if (isConnected
-          && publisher.LastPublished is { State: not MachineState.Offline }
-          // Paced from the last status the sink actually accepted, not from the last notification
-          // received. PublishAsync suppresses a status equal to the last one delivered, so frequent
-          // ignored notifications (system_stats is subscribed but unmapped) would keep postponing the
-          // refresh forever and a connected idle printer would look offline.
-          && QuietLongEnough(publisher))
-        {
-          // Periodically re-emit while connected, as the polling contract requires for real-time
-          // providers. Refresh bypasses duplicate suppression, which would otherwise drop it.
-          await publisher.RefreshAsync(LifetimeToken);
-        }
+        await publisher.RepublishAsync(LifetimeToken);
+      }
+      else if (isConnected
+        && publisher.LastPublished is { State: not MachineState.Offline }
+        // Paced from the last status the sink actually accepted, not from the last notification
+        // received. PublishAsync suppresses a status equal to the last one delivered, so frequent
+        // ignored notifications (system_stats is subscribed but unmapped) would keep postponing the
+        // refresh forever and a connected idle printer would look offline.
+        && QuietLongEnough(publisher))
+      {
+        // Periodically re-emit while connected, as the polling contract requires for real-time
+        // providers. Refresh bypasses duplicate suppression, which would otherwise drop it.
+        await publisher.RefreshAsync(LifetimeToken);
       }
 
       if (_webSocket == null || _webSocket.State != WebSocketState.Open)
@@ -233,7 +237,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
             return;
 
           _connectionRunning = true;
-          connectionTask = TrackedConnectAsync();
+          connectionTask = TrackedConnectAsync(publisher);
           _connectionTask = connectionTask;
         }
 
@@ -248,11 +252,11 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     }
   }
 
-  async Task TrackedConnectAsync()
+  async Task TrackedConnectAsync(MachineStatusPublisher publisher)
   {
     try
     {
-      await Connect();
+      await Connect(publisher);
     }
     finally
     {
@@ -263,7 +267,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     }
   }
 
-  async Task Connect()
+  async Task Connect(MachineStatusPublisher publisher)
   {
     if (_machine is null || _stopped)
       return;
@@ -294,10 +298,10 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
 
       _log.Info($"Connected to Moonraker at {webSocketUri}");
       await OnConnected();
-      await ReceiveLoop();
+      await ReceiveLoop(publisher);
 
       if (!_stopped)
-        await PublishOfflineAsync();
+        await PublishOfflineAsync(publisher);
     }
     catch (Exception ex)
     {
@@ -307,7 +311,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
       if (!_stopped)
       {
         _log.Error("WebSocket connection failed", ex);
-        await PublishOfflineAsync();
+        await PublishOfflineAsync(publisher);
       }
     }
     finally
@@ -316,10 +320,9 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     }
   }
 
-  async Task PublishOfflineAsync()
+  async Task PublishOfflineAsync(MachineStatusPublisher publisher)
   {
-    var publisher = _publisher;
-    if (_machine is null || _stopped || publisher is null)
+    if (_machine is null || publisher.IsSessionDead)
       return;
 
     // Drain first so a status captured before the disconnect cannot be delivered after Offline. Bounded,
@@ -392,7 +395,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     }
   }
 
-  async Task ReceiveLoop()
+  async Task ReceiveLoop(MachineStatusPublisher publisher)
   {
     while (_cancellationTokenSource?.IsCancellationRequested == false)
     {
@@ -411,11 +414,11 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
       } while (!receiveResult.EndOfMessage);
 
       var messageText = Encoding.UTF8.GetString(ms.ToArray());
-      await HandleIncomingMessage(messageText);
+      await HandleIncomingMessage(messageText, publisher);
     }
   }
 
-  async Task HandleIncomingMessage(string messageText)
+  async Task HandleIncomingMessage(string messageText, MachineStatusPublisher publisher)
   {
     if (string.IsNullOrWhiteSpace(messageText))
       return;
@@ -435,7 +438,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
 
       if (result["status"] is JObject status)
       {
-        await ProcessStatusUpdate(status);
+        await ProcessStatusUpdate(status, publisher);
         return;
       }
     }
@@ -446,7 +449,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     {
       if (arr[0] is JObject statusUpdate)
       {
-        await ProcessStatusUpdate(statusUpdate);
+        await ProcessStatusUpdate(statusUpdate, publisher);
       }
     }
   }
@@ -474,7 +477,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     return names;
   }
 
-  async Task ProcessStatusUpdate(JObject update)
+  async Task ProcessStatusUpdate(JObject update, MachineStatusPublisher publisher)
   {
     if (_machine is null)
       return;
@@ -495,7 +498,7 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
     // The most recent status this provider produced, used to carry forward values Moonraker omits from
     // a partial update. LastRequested rather than LastPublished: a status still waiting on the sink is
     // still the best knowledge available about the printer.
-    var lastStatus = _publisher?.LastRequested;
+    var lastStatus = publisher.LastRequested;
 
     var nextStatus = new MachineStatus { MachineId = _machine.Id, State = nextState ?? lastStatus?.State ?? MachineState.Idle };
 
@@ -553,10 +556,6 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
         EstimatedTimeRemaining = estimated,
       };
     }
-
-    var publisher = _publisher;
-    if (publisher is null)
-      return;
 
     // Lifetime token, not the connection's: the connection token is cancelled on every disconnect, which
     // would abandon a status that still needs delivering and would not help shutdown at all.
