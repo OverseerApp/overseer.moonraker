@@ -566,10 +566,13 @@ public sealed class MoonrakerMachineProvider(IPluginLogger log, Func<HttpClient>
   /// <summary>
   /// True when nothing has reached the sink for a full polling interval, so a keep-alive is due.
   /// Never delivered counts as quiet: the first status must go out immediately.
+  ///
+  /// Paced from the monotonic <see cref="MachineStatusPublisher.TimeSinceLastDelivery"/> so a backward
+  /// clock adjustment cannot stall the keep-alive and make a connected idle machine look offline.
   /// </summary>
   bool QuietLongEnough(MachineStatusPublisher publisher) =>
-    publisher.LastDeliveredAt is not { } delivered
-      || DateTime.UtcNow - delivered >= TimeSpan.FromMilliseconds(_timer?.Interval ?? 0);
+    publisher.TimeSinceLastDelivery is not { } elapsed
+      || elapsed >= TimeSpan.FromMilliseconds(_timer?.Interval ?? 0);
 
   /// <summary>
   /// Sends a JSON-RPC request. Failures and caller cancellation are propagated so a control
