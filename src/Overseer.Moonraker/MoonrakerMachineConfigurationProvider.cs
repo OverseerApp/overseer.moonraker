@@ -50,20 +50,29 @@ public class MoonrakerMachineConfigurationProvider : IMachineConfigurationProvid
 
     // Accept a bare address, an address with a port (e.g. "192.168.1.100:7125") or a full
     // reverse-proxy URL, and resolve one endpoint that both the API and the websocket use.
-    var url = MoonrakerEndpoint.TryBuildHttpUrl(updatedMachine.IpAddress);
-    if (url is null)
+    var apiUrl = MoonrakerEndpoint.TryBuildHttpUrl(updatedMachine.IpAddress);
+    if (apiUrl is null)
     {
       throw new OverseerException("invalid_request");
     }
 
-    updatedMachine.Url = url;
+    // Machine.Url holds the printer's web interface address: Overseer links to it and resolves
+    // relative webcam paths against it. The API endpoint is derived from the configured address at
+    // each use and is not stored.
+    var webUrl = MoonrakerEndpoint.TryBuildWebUrl(updatedMachine.IpAddress);
+    if (webUrl is null)
+    {
+      throw new OverseerException("invalid_request");
+    }
+
+    updatedMachine.Url = webUrl;
 
     var tools = new List<MachineTool>();
     var heaterObjectNames = new Dictionary<int, string>();
 
     // Detect extruders. Klipper also exposes objects such as "extruder_stepper <name>", which are
     // not heaters, so only "extruder" and numerically suffixed extruders are accepted.
-    var objectsUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "printer/objects/list");
+    var objectsUri = MoonrakerEndpoint.BuildApiUri(apiUrl, "printer/objects/list");
     var printerObjectList = await client.GetFromJsonAsync<PrinterObjectListResponse>(objectsUri, cancellationToken);
     var extruderObjects = printerObjectList?.Result?.Objects.Select(x => x.Trim()).Where(x => x.StartsWith("extruder"));
     if (extruderObjects != null)
@@ -80,7 +89,7 @@ public class MoonrakerMachineConfigurationProvider : IMachineConfigurationProvid
     }
 
     // Detect heaters, keeping each object's name so temperature lookups do not depend on list order.
-    var heatersUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "printer/objects/query?heaters");
+    var heatersUri = MoonrakerEndpoint.BuildApiUri(apiUrl, "printer/objects/query?heaters");
     var heaters = await client.GetFromJsonAsync<HeatersResponse>(heatersUri, cancellationToken);
     var availableHeaters = heaters?.Result?.Status?.Heaters?.AvailableHeaters;
     if (availableHeaters is not null)
@@ -125,7 +134,7 @@ public class MoonrakerMachineConfigurationProvider : IMachineConfigurationProvid
     }
 
     // Detect webcams
-    var camerasUri = MoonrakerEndpoint.BuildApiUri(updatedMachine.Url, "server/webcams/list");
+    var camerasUri = MoonrakerEndpoint.BuildApiUri(apiUrl, "server/webcams/list");
     var cameras = await client.GetFromJsonAsync<CameraListResponse>(camerasUri, cancellationToken);
     if (cameras?.Result?.Webcams?.Count > 0)
     {
