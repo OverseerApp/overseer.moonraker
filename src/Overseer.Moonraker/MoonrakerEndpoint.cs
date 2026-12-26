@@ -7,6 +7,10 @@ namespace Overseer.Moonraker;
 /// The configured value may be a bare address ("192.168.1.100"), an address with a port
 /// ("192.168.1.100:7125"), or a reverse-proxy URL ("http://klipper.local/moonraker"). When no port
 /// is present Moonraker's default 7125 is used; <see cref="UriBuilder"/> would otherwise pick 80.
+///
+/// The Moonraker API port serves only the API. The printer's web interface is served by the Klipper
+/// front-end (Mainsail/Fluidd), which typically listens on the scheme's default port, so
+/// <see cref="TryBuildWebUrl"/> resolves that address from the same configured value.
 /// </summary>
 internal static class MoonrakerEndpoint
 {
@@ -24,6 +28,35 @@ internal static class MoonrakerEndpoint
     var builder = new UriBuilder(scheme, Bracket(host), port ?? DefaultPort, path);
     return builder.ToString().TrimEnd('/') + "/";
   }
+
+  /// <summary>
+  /// Builds the address of the printer's web interface, which is what Overseer links to and what
+  /// relative webcam paths are resolved against.
+  ///
+  /// The Moonraker API port never serves the interface, so it is discarded: a bare address falls
+  /// back to the scheme's default port, and a port equal to <see cref="DefaultPort"/> is dropped
+  /// even when it was typed. Any other explicit port is kept so a reverse proxy mounted on a
+  /// non-standard port stays reachable.
+  /// </summary>
+  public static string? TryBuildWebUrl(string? address)
+  {
+    if (!TryParse(address, out var scheme, out var host, out var port, out var path, out var hasScheme))
+      return null;
+
+    var webPort = port == DefaultPort ? null : port;
+    var builder = hasScheme
+      ? new UriBuilder(scheme, Bracket(host), webPort ?? DefaultWebPort(scheme), path.Length == 0 ? "/" : path)
+      : new UriBuilder(scheme, Bracket(host), DefaultWebPort(scheme), "/");
+
+    // UriBuilder writes an explicit ":80"/":443" once its Port has been assigned, even when it is
+    // the scheme default; clearing it lets the Uri drop the port from the rendered address.
+    if (builder.Port == DefaultWebPort(scheme))
+      builder.Port = -1;
+
+    return builder.Uri.ToString();
+  }
+
+  static int DefaultWebPort(string scheme) => scheme == Uri.UriSchemeHttps ? 443 : 80;
 
   /// <summary>
   /// Builds the WebSocket endpoint for the same host, port and path prefix as <paramref name="httpUrl"/>.
@@ -50,18 +83,22 @@ internal static class MoonrakerEndpoint
   // UriBuilder requires a bracketed IPv6 literal.
   static string Bracket(string host) => host.Contains(':') && !host.StartsWith('[') ? "[" + host + "]" : host;
 
-  static bool TryParse(string? address, out string scheme, out string host, out int? port, out string path)
+  static bool TryParse(string? address, out string scheme, out string host, out int? port, out string path) =>
+    TryParse(address, out scheme, out host, out port, out path, out _);
+
+  static bool TryParse(string? address, out string scheme, out string host, out int? port, out string path, out bool hasScheme)
   {
     scheme = Uri.UriSchemeHttp;
     host = string.Empty;
     port = null;
     path = string.Empty;
+    hasScheme = false;
 
     if (string.IsNullOrWhiteSpace(address))
       return false;
 
     var candidate = address.Trim();
-    var hasScheme = candidate.Contains(Uri.SchemeDelimiter);
+    hasScheme = candidate.Contains(Uri.SchemeDelimiter);
 
     // Remember the scheme-less text before it is rewritten, so an explicitly typed port can be found
     // in it later.

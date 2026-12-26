@@ -51,8 +51,8 @@ public record MoonrakerMachine : Machine
   }
 
   /// <summary>
-  /// This is constructed from the IP address and is not meant to be set by the user.
-  /// However, if Overseer finds a URL in the properties it will link to the web interface.
+  /// The address of the printer's web interface. Overseer links to it from the machine card and
+  /// resolves relative webcam paths against it.
   /// </summary>
   [MachineProperty(isIgnored: true)]
   public string? Url
@@ -110,10 +110,8 @@ public record MoonrakerMachine : Machine
   {
     get
     {
-      // Url is normally populated by the configuration provider, but a machine that has not been
-      // reconfigured since (or a test fixture that only sets IpAddress) still has to connect, so
-      // resolve the endpoint from the address when the cached URL is missing or unusable.
-      var wsUrl = MoonrakerEndpoint.TryBuildWebSocketUrl(Url) ?? MoonrakerEndpoint.TryBuildWebSocketUrl(MoonrakerEndpoint.TryBuildHttpUrl(IpAddress));
+      // The API endpoint is derived from the configured address; Url holds the web interface address.
+      var wsUrl = MoonrakerEndpoint.TryBuildWebSocketUrl(MoonrakerEndpoint.TryBuildHttpUrl(IpAddress));
       if (wsUrl is null || !Uri.TryCreate(wsUrl, UriKind.Absolute, out var uri))
         return null;
 
